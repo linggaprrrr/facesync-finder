@@ -4,8 +4,8 @@ import torch
 from dotenv import load_dotenv
 
 load_dotenv()
-API_BASE = "http://localhost:8001"
-# API_BASE = "https://api.ownize.app"
+# API_BASE = "http://localhost:8001"
+API_BASE = "https://api.ownize.app"
 
 class FaceEncoder:
     _resnet = None
