@@ -5,6 +5,10 @@ from PyQt5.QtWidgets import (
     QApplication, QMessageBox, QSplashScreen
 )
 from PyQt5.QtCore import Qt, QTimer
+import os
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+
 
 def fix_pyinstaller_paths():
     """Fix import paths for PyInstaller"""

@@ -515,11 +515,11 @@ class FaceSearchDialog(QDialog):
         slider_layout.setContentsMargins(0, 0, 0, 0)
         slider_layout.setSpacing(10)
         
-        # Slider (70% to 90%)
+        # Slider (55% to 90%)
         self.radius_slider = QSlider(Qt.Horizontal)
-        self.radius_slider.setMinimum(70)  # 70%
+        self.radius_slider.setMinimum(55)  # 55%
         self.radius_slider.setMaximum(90)  # 90%
-        self.radius_slider.setValue(70)    # Default 70%
+        self.radius_slider.setValue(55)    # Default 55%
         self.radius_slider.setTickPosition(QSlider.TicksBelow)
         self.radius_slider.setTickInterval(5)
         self.radius_slider.setStyleSheet("""

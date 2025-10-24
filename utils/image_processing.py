@@ -2,7 +2,7 @@ import logging
 import cv2
 import numpy as np
 import torch
-from core.optimized_retina_face_detector import OptimizedRetinaFaceDetector
+from core.mtcnn_face_detector import OptimizedMTCNNDetector
 from core.device_setup import FaceEncoder
 
 logger = logging.getLogger(__name__)
@@ -31,14 +31,8 @@ def get_shared_detector():
     global _detector_instance
     if _detector_instance is None:
         device = 'cpu' 
-        _detector_instance = OptimizedRetinaFaceDetector(
-            device=device,
-            conf_threshold=0.6,
-            nms_threshold=0.4,
-            max_size=640  # Bisa naik ke 1024 jika pakai GPU untuk akurasi lebih tinggi
-        )
+        _detector_instance = OptimizedMTCNNDetector(device=device, max_size=640)
         
-        # Log GPU usage
         
             
     return _detector_instance
