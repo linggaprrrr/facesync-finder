@@ -6,17 +6,18 @@ from PyQt5.QtWidgets import (
     QSplitter, QGroupBox, QSlider, QSpinBox, QCheckBox
 )
 from PyQt5.QtCore import (
-    Qt, QTimer, pyqtSignal, QThread, QPropertyAnimation,
-    QEasingCurve, QSettings
+    Qt, QTimer, pyqtSignal, QThread,
+    QPropertyAnimation, QEasingCurve, QSettings
 )
 from PyQt5.QtGui import QPixmap, QImage
+
 import cv2
 import numpy as np
 import requests
 import os
 
-# ✅ NEW WORKER
 from workers.face_detection_worker import FaceDetectionWorker
+from workers.camera_init_worker import CameraInitWorker
 
 
 # ============================
@@ -26,7 +27,7 @@ class SearchThread(QThread):
     results_ready = pyqtSignal(list)
     search_failed = pyqtSignal(str)
 
-    def __init__(self, embedding, api_base, radius=0.7):
+    def __init__(self, embedding, api_base, radius):
         super().__init__()
         self.embedding = embedding
         self.api_base = api_base
@@ -34,7 +35,7 @@ class SearchThread(QThread):
 
     def run(self):
         try:
-            response = requests.post(
+            resp = requests.post(
                 f"{self.api_base}/faces/search-by-face",
                 json={
                     "embedding": self.embedding,
@@ -42,52 +43,49 @@ class SearchThread(QThread):
                     "top_k": 100,
                     "collection_name": "face_embeddings",
                 },
-                timeout=30,
                 headers={"Content-Type": "application/json"},
+                timeout=30
             )
 
-            if response.status_code == 200:
-                data = response.json()
+            if resp.status_code == 200:
+                data = resp.json()
                 results = data.get("data", data.get("results", []))
                 self.results_ready.emit(results)
             else:
-                self.search_failed.emit(f"Search failed ({response.status_code})")
+                self.search_failed.emit(
+                    f"Search failed ({resp.status_code})"
+                )
 
         except Exception as e:
             self.search_failed.emit(str(e))
 
 
 # ============================
-# CAMERA WIDGET
+# CAMERA WIDGET (DISPLAY ONLY)
 # ============================
 class CameraWidget(QWidget):
-    capture_requested = pyqtSignal(np.ndarray)
-
     def __init__(self):
         super().__init__()
         self.camera = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_frame)
         self.current_frame = None
-        self.init_ui()
+        self._init_ui()
 
-    def init_ui(self):
+    def _init_ui(self):
         layout = QVBoxLayout(self)
         self.label = QLabel("📷 Initializing camera...")
         self.label.setAlignment(Qt.AlignCenter)
         self.label.setMinimumSize(640, 480)
-        self.label.setStyleSheet("background:#fff;border:2px solid #ddd;border-radius:10px;")
+        self.label.setStyleSheet(
+            "background:#fff;border:2px solid #ddd;border-radius:10px;"
+        )
         layout.addWidget(self.label)
 
-    def start_camera(self):
-        for idx in [0, 1, 2]:
-            cam = cv2.VideoCapture(idx)
-            if cam.isOpened():
-                self.camera = cam
-                self.timer.start(30)
-                return True
-        self.label.setText("❌ Camera not available")
-        return False
+    # camera disuntik dari worker
+    def set_camera(self, camera):
+        self.camera = camera
+        self.timer.start(30)
 
     def stop_camera(self):
         self.timer.stop()
@@ -98,19 +96,22 @@ class CameraWidget(QWidget):
     def update_frame(self):
         if not self.camera:
             return
+
         ret, frame = self.camera.read()
         if not ret:
             return
 
         self.current_frame = frame
-        self.display_frame(frame)
+        self._display_frame(frame)
 
-    def display_frame(self, frame):
+    def _display_frame(self, frame):
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
         img = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888)
         pix = QPixmap.fromImage(img).scaled(
-            self.label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+            self.label.size(),
+            Qt.KeepAspectRatio,
+            Qt.SmoothTransformation
         )
         self.label.setPixmap(pix)
 
@@ -123,46 +124,52 @@ class FaceSearchDialog(QDialog):
 
     def __init__(self, face_detector, resnet, device, api_base, parent=None):
         super().__init__(parent)
+
+        # external deps
         self.face_detector = face_detector
         self.resnet = resnet
         self.device = device
         self.api_base = api_base
 
+        # state
         self.current_embedding = None
         self.settings = QSettings("FaceSync", "FaceSearch")
 
-        self.setWindowTitle("Face Search")
-        self.resize(1200, 750)
-
-        # ✅ WORKER (START ONCE)
+        # workers
         self.detection_worker = FaceDetectionWorker(
             self.face_detector, self.resnet, self.device
         )
         self.detection_worker.face_detected.connect(self.on_face_detected)
         self.detection_worker.detection_failed.connect(self.on_detection_failed)
-        
 
-        self.init_ui()
-        self.setup_animation()
-        self.load_settings()
+        self.camera_worker = None
+        self.search_thread = None
+
+        # window
+        self.setWindowTitle("Face Search")
+        self.resize(1200, 750)
+
+        self._init_ui()
+        self._setup_animation()
+        self._load_settings()
 
     # ============================
     # UI
     # ============================
-    def init_ui(self):
+    def _init_ui(self):
         main = QVBoxLayout(self)
 
         title = QLabel("🔍 Face Search")
         title.setStyleSheet("font-size:24px;font-weight:bold;")
         main.addWidget(title)
 
-        self.create_settings_panel()
+        self._create_settings_panel()
         main.addWidget(self.settings_group)
 
         splitter = QSplitter(Qt.Horizontal)
         main.addWidget(splitter)
 
-        # LEFT (CAMERA)
+        # LEFT
         left = QWidget()
         lyt = QVBoxLayout(left)
 
@@ -179,7 +186,7 @@ class FaceSearchDialog(QDialog):
 
         splitter.addWidget(left)
 
-        # RIGHT (RESULTS)
+        # RIGHT
         right = QWidget()
         rlyt = QVBoxLayout(right)
 
@@ -192,16 +199,17 @@ class FaceSearchDialog(QDialog):
 
         splitter.addWidget(right)
 
-        # AUTO CAPTURE
+        # auto capture
         self.auto_timer = QTimer(self)
         self.auto_timer.timeout.connect(self.auto_capture)
 
-    def create_settings_panel(self):
+    def _create_settings_panel(self):
         self.settings_group = QGroupBox("🔧 Search Settings")
         lyt = QHBoxLayout(self.settings_group)
 
         self.radius_slider = QSlider(Qt.Horizontal)
         self.radius_slider.setRange(70, 90)
+
         self.radius_spin = QSpinBox()
         self.radius_spin.setRange(70, 90)
 
@@ -217,29 +225,58 @@ class FaceSearchDialog(QDialog):
         lyt.addWidget(self.auto_save)
 
     # ============================
-    # CAMERA FLOW
+    # LIFECYCLE
     # ============================
-    
+    def post_show_init(self):
+        # start face detection worker
+        self.detection_worker.start()
 
-    def closeEvent(self, e):
+        # init camera async
+        self.camera_widget.label.setText("📷 Opening camera...")
+        self._start_camera_async()
+
+    def closeEvent(self, event):
         self.auto_timer.stop()
+
+        if self.camera_worker:
+            self.camera_worker.stop()
+
         self.camera_widget.stop_camera()
         self.detection_worker.stop()
-        self.save_settings()
-        super().closeEvent(e)
 
+        self._save_settings()
+        super().closeEvent(event)
+
+    # ============================
+    # CAMERA ASYNC
+    # ============================
+    def _start_camera_async(self):
+        self.camera_worker = CameraInitWorker(camera_indices=(0, 1, 2))
+        self.camera_worker.camera_ready.connect(self.on_camera_ready)
+        self.camera_worker.camera_failed.connect(self.on_camera_failed)
+        self.camera_worker.start()
+
+    def on_camera_ready(self, camera):
+        self.camera_widget.set_camera(camera)
+        self.auto_timer.start(500)
+        self.status_label.setText("✅ Camera ready")
+
+    def on_camera_failed(self, error):
+        self.camera_widget.label.setText("❌ Camera failed")
+        self.status_label.setText(f"❌ {error}")
+
+    # ============================
+    # AUTO CAPTURE → FACE DETECT
+    # ============================
     def auto_capture(self):
         if self.camera_widget.current_frame is not None:
             self.detection_worker.enqueue_frame(
                 self.camera_widget.current_frame
             )
 
-    # ============================
-    # FACE DETECTION CALLBACK
-    # ============================
     def on_face_detected(self, frame, embedding):
         self.current_embedding = embedding
-        self.camera_widget.display_frame(frame)
+        self.camera_widget._display_frame(frame)
         self.search_btn.setEnabled(True)
         self.status_label.setText("✅ Face detected")
 
@@ -272,10 +309,13 @@ class FaceSearchDialog(QDialog):
     def on_search_results(self, results):
         formatted = []
 
+        self.results_list.setUpdatesEnabled(False)
         for r in results:
-            filename = r.get("filename") or os.path.basename(
-                r.get("original_path", "")
+            filename = (
+                r.get("filename")
+                or os.path.basename(r.get("original_path", ""))
             )
+
             formatted.append({
                 "file_path": r.get("file_path"),
                 "filename": filename,
@@ -285,10 +325,12 @@ class FaceSearchDialog(QDialog):
                 "original_path": r.get("original_path"),
             })
 
-            item = QListWidgetItem(
-                f"{filename} - {r.get('similarity',0)*100:.1f}%"
+            self.results_list.addItem(
+                QListWidgetItem(
+                    f"{filename} - {r.get('similarity',0)*100:.1f}%"
+                )
             )
-            self.results_list.addItem(item)
+        self.results_list.setUpdatesEnabled(True)
 
         self.search_completed.emit(formatted)
 
@@ -298,19 +340,19 @@ class FaceSearchDialog(QDialog):
     # ============================
     # SETTINGS
     # ============================
-    def load_settings(self):
+    def _load_settings(self):
         val = self.settings.value("radius", 70, type=int)
         self.radius_slider.setValue(val)
         self.radius_spin.setValue(val)
 
-    def save_settings(self):
+    def _save_settings(self):
         if self.auto_save.isChecked():
             self.settings.setValue("radius", self.radius_spin.value())
 
     # ============================
     # ANIMATION
     # ============================
-    def setup_animation(self):
+    def _setup_animation(self):
         self.setWindowOpacity(0)
         anim = QPropertyAnimation(self, b"windowOpacity")
         anim.setDuration(250)
@@ -319,15 +361,3 @@ class FaceSearchDialog(QDialog):
         anim.setEasingCurve(QEasingCurve.OutCubic)
         anim.start()
         self._anim = anim
-
-    def post_show_init(self):
-        # start worker setelah dialog terlihat
-        self.detection_worker.start()
-
-        # start camera setelah event loop jalan
-        QTimer.singleShot(100, self.start_camera_safe)
-    
-    def start_camera_safe(self):
-        if self.camera_widget.start_camera():
-            self.auto_timer.start(500)
-

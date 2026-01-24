@@ -1,1 +1,2 @@
 from .face_detection_worker import FaceDetectionWorker
+from .camera_init_worker import CameraInitWorker
