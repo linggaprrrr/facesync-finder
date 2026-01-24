@@ -140,7 +140,7 @@ class FaceSearchDialog(QDialog):
         )
         self.detection_worker.face_detected.connect(self.on_face_detected)
         self.detection_worker.detection_failed.connect(self.on_detection_failed)
-        self.detection_worker.start()
+        
 
         self.init_ui()
         self.setup_animation()
@@ -219,10 +219,7 @@ class FaceSearchDialog(QDialog):
     # ============================
     # CAMERA FLOW
     # ============================
-    def showEvent(self, e):
-        super().showEvent(e)
-        if self.camera_widget.start_camera():
-            self.auto_timer.start(500)
+    
 
     def closeEvent(self, e):
         self.auto_timer.stop()
@@ -322,3 +319,15 @@ class FaceSearchDialog(QDialog):
         anim.setEasingCurve(QEasingCurve.OutCubic)
         anim.start()
         self._anim = anim
+
+    def post_show_init(self):
+        # start worker setelah dialog terlihat
+        self.detection_worker.start()
+
+        # start camera setelah event loop jalan
+        QTimer.singleShot(100, self.start_camera_safe)
+    
+    def start_camera_safe(self):
+        if self.camera_widget.start_camera():
+            self.auto_timer.start(500)
+

@@ -650,7 +650,7 @@ class ExplorerWindow(QMainWindow):
 
             # Show dialog - should be fast now
             search_dialog.show()
-            
+            QTimer.singleShot(0, search_dialog.post_show_init)
             
         except Exception as e:
             self.log_with_timestamp(f"❌ Error opening face search: {str(e)}")
