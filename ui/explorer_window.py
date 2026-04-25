@@ -13,7 +13,7 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import (
     QMainWindow, QListView, QFileDialog, QTextEdit, QPushButton, QVBoxLayout, QWidget, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QAbstractItemView, QTabWidget, QProgressBar,
-    QProgressDialog
+    QProgressDialog, QStackedWidget
 )
 from PyQt5.QtCore import QThread, pyqtSignal, QTimer
 from PyQt5.QtWidgets import QProgressDialog
@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import QProgressDialog
 from utils.features import DragDropListWidget
 from ui.face_search_dialog import FaceSearchDialog
 from ui.navigation_preview import NavigationPreviewDialog
+from ui.theme import C, GLOBAL_QSS, btn_primary, btn_success, btn_ghost, similarity_color
 from utils.image_processing import get_shared_detector
 from core.device_setup import FaceEncoder
 
@@ -405,53 +406,167 @@ class ExplorerWindow(QMainWindow):
         # Start background model loading setelah UI siap
         QTimer.singleShot(3000, self.start_background_model_loading)
 
-        # init window search btn
         self.FaceSearchDialogClass = FaceSearchDialog
+
+        # Wire checkout panel after all other UI is ready
+        QTimer.singleShot(0, self._init_checkout)
 
 
     def _init_ui(self):
-        """Initialize UI components - TIDAK BERUBAH"""
-        # Top controls
-        self.path_display = QLabel()
-        self.path_display.setStyleSheet("font-weight: bold; font-size: 14px; padding: 5px;")
-        
-        top_layout = QHBoxLayout()        
-        top_layout.addWidget(QLabel("📁"))
-        top_layout.addWidget(self.path_display)
-        top_layout.addStretch()
+        # ── Root: sidebar + right panel ──────────────────────────────────────
+        root_widget = QWidget()
+        root_h = QHBoxLayout(root_widget)
+        root_h.setContentsMargins(0, 0, 0, 0)
+        root_h.setSpacing(0)
+        self.setCentralWidget(root_widget)
 
-        # File list
-        self.file_list = DragDropListWidget(self)
-        self.file_list.setViewMode(QListView.IconMode)
-        self.file_list.setIconSize(QPixmap(100, 100).size())
-        self.file_list.setResizeMode(QListView.Adjust)
-        self.file_list.setSpacing(10)
-        self.file_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.file_list.setWordWrap(True)
-        self.file_list.setGridSize(QPixmap(140, 140).size())
+        # ── Sidebar ──────────────────────────────────────────────────────────
+        sidebar = QWidget()
+        sidebar.setFixedWidth(220)
+        sidebar.setStyleSheet(f"""
+            QWidget {{
+                background-color: {C.SURFACE};
+                border-right: 1px solid {C.BORDER};
+            }}
+        """)
+        sb_layout = QVBoxLayout(sidebar)
+        sb_layout.setContentsMargins(0, 0, 0, 0)
+        sb_layout.setSpacing(0)
 
-        # Progress bar
+        # Brand
+        brand = QWidget()
+        brand.setFixedHeight(60)
+        brand.setStyleSheet(f"background-color: {C.SURFACE}; border-bottom: 1px solid {C.BORDER};")
+        brand_l = QHBoxLayout(brand)
+        brand_l.setContentsMargins(16, 0, 16, 0)
+        logo_lbl = QLabel("🔍")
+        logo_lbl.setStyleSheet("font-size: 22px; background: transparent; border: none;")
+        app_name = QLabel("Ownize")
+        app_name.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {C.TEXT}; background: transparent; border: none;")
+        brand_l.addWidget(logo_lbl)
+        brand_l.addWidget(app_name)
+        brand_l.addStretch()
+        sb_layout.addWidget(brand)
+
+        # Nav items
+        nav_area = QWidget()
+        nav_area.setStyleSheet("background: transparent; border: none;")
+        nav_v = QVBoxLayout(nav_area)
+        nav_v.setContentsMargins(8, 12, 8, 12)
+        nav_v.setSpacing(2)
+
+        self.face_search_nav_btn = self._nav_item("👤", "Face Search", active=False)
+        self.face_search_nav_btn.clicked.connect(self.open_face_search)
+        nav_v.addWidget(self.face_search_nav_btn)
+
+        sb_layout.addWidget(nav_area)
+
+        # Divider
+        div = QWidget()
+        div.setFixedHeight(1)
+        div.setStyleSheet(f"background: {C.BORDER}; border: none;")
+        sb_layout.addWidget(div)
+        sb_layout.addStretch()
+
+        # Version footer
+        ver = QLabel("Ownize Face Search")
+        ver.setStyleSheet(f"color: {C.TEXT_DISABLED}; font-size: 11px; padding: 12px 16px; background: transparent; border: none;")
+        sb_layout.addWidget(ver)
+
+        root_h.addWidget(sidebar)
+
+        # ── Right panel ───────────────────────────────────────────────────────
+        right_panel = QWidget()
+        right_panel.setStyleSheet(f"background-color: {C.BG};")
+        right_v = QVBoxLayout(right_panel)
+        right_v.setContentsMargins(0, 0, 0, 0)
+        right_v.setSpacing(0)
+
+        # Top bar
+        topbar = QWidget()
+        topbar.setFixedHeight(56)
+        topbar.setStyleSheet(f"""
+            QWidget {{
+                background-color: {C.SURFACE};
+                border-bottom: 1px solid {C.BORDER};
+            }}
+        """)
+        tb_layout = QHBoxLayout(topbar)
+        tb_layout.setContentsMargins(20, 0, 20, 0)
+        tb_layout.setSpacing(12)
+
+        self.path_display = QLabel("Photos")
+        self.path_display.setStyleSheet(f"font-size: 15px; font-weight: 600; color: {C.TEXT}; background: transparent; border: none;")
+        tb_layout.addWidget(self.path_display)
+        tb_layout.addStretch()
+        right_v.addWidget(topbar)
+
+        # Content area (self.main_layout — preserved for insertWidget compatibility)
+        content_widget = QWidget()
+        content_widget.setStyleSheet(f"background-color: {C.BG};")
+        self.main_layout = QVBoxLayout(content_widget)
+        self.main_layout.setContentsMargins(20, 16, 20, 16)
+        self.main_layout.setSpacing(12)
+
+        # Progress
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
+        self.progress_bar.setFixedHeight(6)
         self.progress_label = QLabel()
-
-        # Log area
-        self.log_text = QTextEdit()
-        self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(150)
-
-        # Layout
-        self.main_layout = QVBoxLayout()
-        self.main_layout.addLayout(top_layout)
+        self.progress_label.setStyleSheet(f"color: {C.TEXT_SECONDARY}; font-size: 12px;")
         self.main_layout.addWidget(self.progress_bar)
         self.main_layout.addWidget(self.progress_label)
-        self.main_layout.addWidget(self.file_list)
-        self.main_layout.addWidget(QLabel("Logs:"))
+
+        # Photo grid
+        self.file_list = DragDropListWidget(self)
+        self.file_list.setViewMode(QListView.IconMode)
+        self.file_list.setIconSize(QPixmap(120, 120).size())
+        self.file_list.setResizeMode(QListView.Adjust)
+        self.file_list.setSpacing(12)
+        self.file_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.file_list.setWordWrap(True)
+        self.file_list.setGridSize(QPixmap(152, 160).size())
+        self.file_list.setStyleSheet(f"""
+            QListWidget {{
+                background-color: transparent;
+                border: none;
+                outline: none;
+            }}
+            QListWidget::item {{
+                background-color: {C.SURFACE};
+                border-radius: 10px;
+                padding: 6px;
+                margin: 4px;
+                color: {C.TEXT};
+            }}
+            QListWidget::item:hover {{
+                background-color: {C.SURFACE_RAISED};
+                border: 1.5px solid {C.BORDER};
+            }}
+            QListWidget::item:selected {{
+                background-color: {C.PRIMARY};
+                color: white;
+                border: 1.5px solid {C.PRIMARY_HOVER};
+            }}
+        """)
+        # Wrap file_list in a content_stack so checkout panel can slide in
+        self.content_stack = QStackedWidget()
+        self.content_stack.setStyleSheet("background: transparent;")
+        self.content_stack.addWidget(self.file_list)  # index 0 — gallery
+        # index 1 (checkout panel) is added after __init__ via _init_checkout()
+        self.main_layout.addWidget(self.content_stack, stretch=1)
+
+        # Log area
+        log_header = QLabel("Activity Log")
+        log_header.setStyleSheet(f"color: {C.TEXT_SECONDARY}; font-size: 11px; font-weight: 600; letter-spacing: 0.5px;")
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.setMaximumHeight(130)
+        self.main_layout.addWidget(log_header)
         self.main_layout.addWidget(self.log_text)
 
-        container = QWidget()
-        container.setLayout(self.main_layout)
-        self.setCentralWidget(container)
+        right_v.addWidget(content_widget, stretch=1)
+        root_h.addWidget(right_panel, stretch=1)
 
         # Status bar
         self.status_bar = self.statusBar()
@@ -459,68 +574,101 @@ class ExplorerWindow(QMainWindow):
         self.embedding_label = QLabel()
         self.status_bar.addPermanentWidget(self.embedding_label)
 
+    def _nav_item(self, icon: str, label: str, active: bool = False) -> QPushButton:
+        btn = QPushButton(f"  {icon}  {label}")
+        btn.setFixedHeight(40)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setCheckable(True)
+        btn.setChecked(active)
+        btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: transparent;
+                color: {C.TEXT_SECONDARY};
+                border: none;
+                border-radius: 8px;
+                text-align: left;
+                padding: 0 12px;
+                font-size: 13px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background-color: {C.BG};
+                color: {C.TEXT};
+            }}
+            QPushButton:checked {{
+                background-color: {C.PRIMARY_TINT};
+                color: {C.PRIMARY};
+                font-weight: 600;
+            }}
+        """)
+        return btn
+
     def init_ui_additions(self):
-        """Add new UI elements - DIMODIFIKASI untuk model loading feedback"""
-        # Create toolbar
         toolbar_widget = QWidget()
+        toolbar_widget.setStyleSheet("background: transparent;")
         toolbar_layout = QHBoxLayout(toolbar_widget)
-        toolbar_layout.setContentsMargins(5, 5, 5, 5)
+        toolbar_layout.setContentsMargins(0, 0, 0, 4)
         toolbar_layout.setSpacing(10)
-        
-        # Face search button - INITIALLY DISABLED
-        self.face_search_btn = QPushButton("⏳ Loading Face Recognition...")
-        self.face_search_btn.setStyleSheet("""
-            QPushButton {
-                background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                          stop: 0 #6c757d, stop: 1 #5a6268);
+
+        self.face_search_btn = QPushButton("⏳ Loading models…")
+        self.face_search_btn.setFixedHeight(38)
+        self.face_search_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {C.TEXT_DISABLED};
                 color: white;
                 border: none;
                 border-radius: 8px;
-                padding: 12px 24px;
-                font-size: 14px;
+                padding: 0 20px;
+                font-size: 13px;
                 font-weight: 600;
-            }
-            QPushButton:enabled {
-                background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                          stop: 0 #5e72e4, stop: 1 #4c63d2);
-            }
-            QPushButton:enabled:hover {
-                background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                          stop: 0 #6b7fe6, stop: 1 #5970d4);
-            }
-            QPushButton:disabled {
-                color: #adb5bd;
-            }
+            }}
+            QPushButton:enabled {{
+                background-color: {C.PRIMARY};
+            }}
+            QPushButton:enabled:hover {{
+                background-color: {C.PRIMARY_HOVER};
+            }}
+            QPushButton:disabled {{
+                background-color: {C.TEXT_DISABLED};
+            }}
         """)
-        self.face_search_btn.setEnabled(False)  # Initially disabled
+        self.face_search_btn.setEnabled(False)
         self.face_search_btn.clicked.connect(self.open_face_search)
-        
-        # Download button - TIDAK BERUBAH
-        self.download_btn = QPushButton("⬇️ Download Selected")
-        self.download_btn.setStyleSheet("""
-            QPushButton {
-                background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                          stop: 0 #28a745, stop: 1 #1e7e34);
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 12px 24px;
-                font-size: 14px;
-                font-weight: 600;
-            }
-            QPushButton:disabled {
-                background-color: #6c757d;
-            }
-        """)
+
+        self.download_btn = QPushButton("↓ Download Selected")
+        self.download_btn.setFixedHeight(38)
+        self.download_btn.setStyleSheet(btn_success(38))
         self.download_btn.clicked.connect(self.download_selected_files)
         self.download_btn.setEnabled(False)
         self.download_btn.setVisible(False)
-        
+
+        self.checkout_btn = QPushButton("🛒 Checkout")
+        self.checkout_btn.setFixedHeight(38)
+        self.checkout_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {C.WARNING};
+                color: white;
+                border: none;
+                border-radius: 8px;
+                padding: 0 20px;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            QPushButton:hover:enabled {{
+                background-color: #E09520;
+            }}
+            QPushButton:disabled {{
+                background-color: {C.TEXT_DISABLED};
+            }}
+        """)
+        self.checkout_btn.setEnabled(False)
+        self.checkout_btn.setVisible(False)
+        self.checkout_btn.clicked.connect(self.open_checkout)
+
         toolbar_layout.addWidget(self.face_search_btn)
         toolbar_layout.addWidget(self.download_btn)
+        toolbar_layout.addWidget(self.checkout_btn)
         toolbar_layout.addStretch()
-        
-        # Insert toolbar
         self.main_layout.insertWidget(2, toolbar_widget)
     
     def _setup_connections(self):
@@ -590,9 +738,10 @@ class ExplorerWindow(QMainWindow):
         # Update UI
         self.face_search_btn.setText("👤 Search by Face")
         self.face_search_btn.setEnabled(True)
-        
-        # Update status
-        self.status_bar.showMessage("Ready - Face recognition models loaded")
+        if hasattr(self, 'face_search_nav_btn'):
+            self.face_search_nav_btn.setEnabled(True)
+
+        self.status_bar.showMessage("Ready — Face recognition loaded")
         self.log_with_timestamp("✅ Face recognition models loaded successfully!")
         
         print("✅ Face search models loaded and ready")
@@ -728,7 +877,10 @@ class ExplorerWindow(QMainWindow):
         self.search_results = results
         self.download_btn.setVisible(True)
         self.download_btn.setEnabled(False)
-        
+        if hasattr(self, 'checkout_btn'):
+            self.checkout_btn.setVisible(True)
+            self.checkout_btn.setEnabled(False)
+
         # Update path display
         if len(outlet_groups) == 1:
             outlet_name = list(outlet_groups.keys())[0]
@@ -738,7 +890,7 @@ class ExplorerWindow(QMainWindow):
             total_results = sum(len(group) for group in outlet_groups.values())
             self.path_display.setText(f"🔍 Face Search Results ({total_results} from {len(outlet_groups)} outlets)")
         
-        self.path_display.setStyleSheet("font-weight: bold; font-size: 14px; padding: 5px; color: #5e72e4;")
+        self.path_display.setStyleSheet(f"font-size: 15px; font-weight: 600; color: {C.PRIMARY}; background: transparent; border: none;")
         
         # Handle multiple outlets with optimization
         if len(outlet_groups) > 1:
@@ -1065,12 +1217,14 @@ class ExplorerWindow(QMainWindow):
         list_widget.itemSelectionChanged.connect(self.update_download_button_state)
     
     def update_download_button_state(self):
-        """Update download button enabled state based on selection"""
+        """Update download/checkout button states based on selection."""
         if not self.is_search_mode or not hasattr(self, 'download_btn'):
             return
-        
         selected_items = self.get_selected_search_items()
-        self.download_btn.setEnabled(len(selected_items) > 0)
+        has_selection = len(selected_items) > 0
+        self.download_btn.setEnabled(has_selection)
+        if hasattr(self, 'checkout_btn'):
+            self.checkout_btn.setEnabled(has_selection)
     
     def get_selected_search_items(self):
         """Get all selected search result items across tabs"""
@@ -1192,7 +1346,7 @@ class ExplorerWindow(QMainWindow):
         
         # Re-enable download button
         self.download_btn.setEnabled(True)
-        self.download_btn.setText("⬇️ Download Selected")
+        self.download_btn.setText("↓ Download Selected")
         
         self.log_with_timestamp(f"🎉 Download completed! {total_files} files saved to {download_dir}")
         
@@ -1225,7 +1379,7 @@ class ExplorerWindow(QMainWindow):
         
         # Re-enable download button
         self.download_btn.setEnabled(True)
-        self.download_btn.setText("⬇️ Download Selected")
+        self.download_btn.setText("↓ Download Selected")
         
         self.log_with_timestamp(f"❌ Download error: {error_message}")
         QMessageBox.critical(self, "Download Error", f"Download failed:\n{error_message}")
@@ -1243,118 +1397,72 @@ class ExplorerWindow(QMainWindow):
         if hasattr(self, 'search_tab_widget'):
             self.search_tab_widget.setVisible(False)
         
-        # Hide download button
         self.download_btn.setVisible(False)
-        
-        # Show normal file list
-        self.file_list.setVisible(True)
+        if hasattr(self, 'checkout_btn'):
+            self.checkout_btn.setVisible(False)
+
+        self._show_gallery()
         
         # Restore normal path display style
-        self.path_display.setStyleSheet("font-weight: bold; font-size: 14px; padding: 5px;")
+        self.path_display.setStyleSheet(f"font-size: 15px; font-weight: 600; color: {C.TEXT}; background: transparent; border: none;")
         
         self.log_with_timestamp("🔙 Exited face search mode")
 
     def apply_modern_theme(self):
-        """Apply modern light theme to the application"""
-        self.setStyleSheet("""
-            QMainWindow {
-                background-color: #f5f5f5;
-            }
-            
-            QLabel {
-                color: #333333;
-            }
-            
-            QLineEdit {
-                background-color: white;
-                border: 1px solid #ddd;
-                border-radius: 6px;
-                padding: 8px;
-                color: #333333;
-                font-size: 14px;
-            }
-            
-            QLineEdit:focus {
-                border-color: #5e72e4;
-                outline: none;
-            }
-            
-            QPushButton {
-                background-color: white;
-                color: #333333;
-                border: 1px solid #ddd;
-                border-radius: 6px;
-                padding: 8px 16px;
-                font-size: 14px;
-            }
-            
-            QPushButton:hover {
-                background-color: #f8f9fa;
-                border-color: #5e72e4;
-            }
-            
-            QPushButton:pressed {
-                background-color: #e9ecef;
-            }
-            
-            QListWidget {
-                background-color: white;
-                border: 1px solid #e0e0e0;
-                border-radius: 8px;
-                padding: 10px;
-                outline: none;
-            }
-            
-            QListWidget::item {
-                background-color: #f8f9fa;
-                border-radius: 6px;
-                padding: 5px;
-                margin: 2px;
-                color: #333333;
-            }
-            
-            QListWidget::item:hover {
-                background-color: #e9ecef;
-                border: 1px solid #5e72e4;
-            }
-            
-            QListWidget::item:selected {
-                background-color: #5e72e4;
-                color: white;
-            }
-            
-            QTextEdit {
-                background-color: white;
-                border: 1px solid #ddd;
-                border-radius: 6px;
-                padding: 8px;
-                color: #333333;
-                font-family: 'Consolas', 'Monaco', monospace;
-                font-size: 12px;
-            }
-            
-            QProgressBar {
-                border: 1px solid #ddd;
-                border-radius: 5px;
-                text-align: center;
-                background-color: #f0f0f0;
-                color: #333333;
-                height: 20px;
-            }
-            
-            QProgressBar::chunk {
-                background-color: #5e72e4;
-                border-radius: 4px;
-            }
-            
-            QStatusBar {
-                background-color: #f5f5f5;
-                color: #666666;
-                border-top: 1px solid #e0e0e0;
-            }
-        """)
+        from ui.theme import setup_fonts
+        setup_fonts()
+        self.setStyleSheet(GLOBAL_QSS)
 
-    
+    # ── Checkout ──────────────────────────────────────────────────────────────
+
+    def _init_checkout(self):
+        """Create checkout panel and add it to content_stack (index 1)."""
+        from ui.checkout_panel import CheckoutPanel
+        self.checkout_panel = CheckoutPanel(self)
+        self.checkout_panel.back_to_gallery.connect(self._show_gallery)
+        self.checkout_panel.transaction_done.connect(self._on_transaction_done)
+        self.content_stack.addWidget(self.checkout_panel)  # index 1
+
+    def open_checkout(self):
+        """Collect selected items + their cached thumbnails, open checkout panel."""
+        selected = self.get_selected_search_items()
+        if not selected:
+            return
+
+        # Build item list in NavigationPreviewDialog format
+        items = []
+        for item in selected:
+            items.append({
+                "thumbnail":   item.data(Qt.UserRole + 5),
+                "original":    item.data(Qt.UserRole + 2),
+                "filename":    item.data(Qt.UserRole)     or "Unknown",
+                "similarity":  item.data(Qt.UserRole + 3) or 0,
+                "outlet_name": item.data(Qt.UserRole + 4) or "",
+            })
+
+        # Collect all thumbnail pixmaps from active search optimizers
+        cache = {}
+        for optimizer in self.search_optimizers:
+            cache.update(optimizer.thumbnail_cache)
+
+        self.checkout_panel.open(items, cache)
+        self.content_stack.setCurrentIndex(1)   # show checkout panel
+        self.path_display.setText("🛒  Checkout")
+        self.path_display.setStyleSheet(
+            f"font-size: 15px; font-weight: 600; color: {C.WARNING}; background: transparent; border: none;"
+        )
+
+    def _show_gallery(self):
+        """Return content_stack to the gallery (file_list)."""
+        if hasattr(self, 'content_stack'):
+            self.content_stack.setCurrentIndex(0)
+        self.file_list.setVisible(True)
+
+    def _on_transaction_done(self, tx: dict):
+        self.log_with_timestamp(
+            f"✅ Transaction {tx.get('kode_transaksi')} completed — {tx.get('total', 0):,} IDR"
+        )
+
     def closeEvent(self, event):
         """Handle application close - UPDATED"""
         # Cleanup search optimizers

@@ -41,10 +41,14 @@ class FastMainApplication:
         
         self.app = QApplication(sys.argv)
         self.app.setApplicationName("FaceSync Finder")
-        
+
+        from ui.theme import setup_fonts, GLOBAL_QSS
+        setup_fonts()
+        self.app.setStyleSheet(GLOBAL_QSS)
+
         # Set application icon
         self.set_app_icon()
-    
+
     def set_app_icon(self):
         """Set application icon from assets"""
         try:
@@ -58,14 +62,7 @@ class FastMainApplication:
         except Exception as e:
             print(f"Failed to set icon: {e}")
             return False
-        
-        # Set application icon
-        self.set_app_icon()
-        
-        self.main_window = None
-        self.splash = None
-        self.load_timer = None
-    
+
     def set_app_icon(self):
         """Set application icon from assets"""
         try:

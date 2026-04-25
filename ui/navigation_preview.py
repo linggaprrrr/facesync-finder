@@ -1,752 +1,733 @@
-# ui/navigation_preview.py - CPU Optimized Version
+# ui/navigation_preview.py
 
 import os
 import logging
 import requests
-import tempfile
-from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QThread
-from PyQt5.QtGui import QPixmap, QKeySequence, QImage
-from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, 
-    QCheckBox, QApplication, QMessageBox, QShortcut
+from PyQt5.QtCore import (
+    Qt, pyqtSignal, QTimer, QThread, QPropertyAnimation,
+    QEasingCurve, QPoint
 )
+from PyQt5.QtGui import (
+    QPixmap, QKeySequence, QColor, QPainter, QBrush, QPen
+)
+from PyQt5.QtWidgets import (
+    QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
+    QCheckBox, QShortcut, QWidget, QSizePolicy,
+    QGraphicsOpacityEffect
+)
+
+from ui.theme import C, btn_success, similarity_color
 
 logger = logging.getLogger(__name__)
 
+
+# ── Image loader thread ───────────────────────────────────────────────────────
+
 class ImageLoaderThread(QThread):
-    """Background thread untuk load images tanpa blocking UI"""
-    image_loaded = pyqtSignal(QPixmap)
+    image_loaded  = pyqtSignal(QPixmap)
     loading_failed = pyqtSignal(str)
-    
+
     def __init__(self, url_or_path):
         super().__init__()
         self.url_or_path = url_or_path
         self.cancelled = False
-    
+
     def cancel(self):
-        """Cancel loading operation"""
         self.cancelled = True
-        
+
     def run(self):
-        """Load image in background"""
         if self.cancelled:
             return
-            
         try:
             if self.url_or_path.startswith(('http://', 'https://')):
-                self.load_from_url()
+                self._load_url()
             elif os.path.exists(self.url_or_path):
-                self.load_from_file()
+                self._load_file()
             else:
                 self.loading_failed.emit("Image not found")
-                
         except Exception as e:
             if not self.cancelled:
                 self.loading_failed.emit(str(e))
-    
-    def load_from_url(self):
-        """Load image from URL"""
+
+    def _load_url(self):
         try:
-            # Set shorter timeout and smaller chunk size
             response = requests.get(self.url_or_path, timeout=5, stream=True)
-            
             if self.cancelled:
                 return
-                
             if response.status_code == 200:
-                # Load in chunks to check cancellation
                 content = b''
                 for chunk in response.iter_content(chunk_size=8192):
                     if self.cancelled:
                         return
                     content += chunk
-                
                 if not self.cancelled:
                     pixmap = QPixmap()
-                    success = pixmap.loadFromData(content)
-                    
-                    if success and not pixmap.isNull():
+                    if pixmap.loadFromData(content) and not pixmap.isNull():
                         self.image_loaded.emit(pixmap)
                     else:
                         self.loading_failed.emit("Invalid image format")
             else:
                 self.loading_failed.emit(f"HTTP {response.status_code}")
-                
         except requests.exceptions.Timeout:
             if not self.cancelled:
                 self.loading_failed.emit("Download timeout")
         except Exception as e:
             if not self.cancelled:
                 self.loading_failed.emit(str(e))
-    
-    def load_from_file(self):
-        """Load image from local file"""
+
+    def _load_file(self):
         try:
             pixmap = QPixmap(self.url_or_path)
-            
             if not self.cancelled and not pixmap.isNull():
                 self.image_loaded.emit(pixmap)
             elif not self.cancelled:
                 self.loading_failed.emit("Invalid image file")
-                
         except Exception as e:
             if not self.cancelled:
                 self.loading_failed.emit(str(e))
 
+
+# ── Floating arrow button ────────────────────────────────────────────────────
+
+class ArrowButton(QPushButton):
+    """Ghost arrow button that floats over the image."""
+
+    def __init__(self, direction: str, parent=None):
+        super().__init__(parent)
+        self.direction = direction  # "left" or "right"
+        self.setFixedSize(48, 48)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet("background: transparent; border: none;")
+        self._opacity = QGraphicsOpacityEffect(self)
+        self._opacity.setOpacity(0.0)
+        self.setGraphicsEffect(self._opacity)
+
+    def fade(self, visible: bool):
+        anim = QPropertyAnimation(self._opacity, b"opacity", self)
+        anim.setDuration(120)
+        anim.setEasingCurve(QEasingCurve.OutQuad)
+        anim.setEndValue(1.0 if visible else 0.0)
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
+        self._anim = anim
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        # Circle background
+        painter.setBrush(QBrush(QColor(255, 255, 255, 38)))
+        painter.setPen(QPen(QColor(255, 255, 255, 60), 1))
+        painter.drawEllipse(2, 2, 44, 44)
+
+        # Arrow
+        painter.setPen(QPen(QColor(255, 255, 255, 220), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        cx, cy = 24, 24
+        if self.direction == "left":
+            points = [QPoint(cx + 6, cy - 8), QPoint(cx - 4, cy), QPoint(cx + 6, cy + 8)]
+        else:
+            points = [QPoint(cx - 6, cy - 8), QPoint(cx + 4, cy), QPoint(cx - 6, cy + 8)]
+        painter.drawPolyline(*points)
+        painter.end()
+
+
+# ── Dot strip navigation ──────────────────────────────────────────────────────
+
+class DotStrip(QWidget):
+    dot_clicked = pyqtSignal(int)
+
+    _MAX_DOTS = 12
+    _DOT_H    = 6
+    _DOT_W_INACTIVE = 6
+    _DOT_W_ACTIVE   = 18
+    _GAP      = 6
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.total   = 0
+        self.current = 0
+        self.offset  = 0   # first visible dot index
+        self.setFixedHeight(20)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_state(self, total: int, current: int):
+        self.total   = total
+        self.current = current
+        visible = min(total, self._MAX_DOTS)
+        # Scroll window
+        if current < self.offset:
+            self.offset = current
+        elif current >= self.offset + visible:
+            self.offset = current - visible + 1
+        self._update_width(visible)
+        self.update()
+
+    def _update_width(self, visible: int):
+        w = (visible - 1) * self._GAP + self._DOT_W_ACTIVE + (visible - 1) * self._DOT_W_INACTIVE
+        self.setFixedWidth(max(w, 20))
+
+    def paintEvent(self, event):
+        if self.total == 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        visible = min(self.total, self._MAX_DOTS)
+        x = 0
+        for i in range(visible):
+            idx = self.offset + i
+            is_active = (idx == self.current)
+            w = self._DOT_W_ACTIVE if is_active else self._DOT_W_INACTIVE
+            color = QColor(255, 255, 255, 220) if is_active else QColor(255, 255, 255, 80)
+            painter.setBrush(QBrush(color))
+            painter.setPen(Qt.NoPen)
+            y = (self.height() - self._DOT_H) // 2
+            painter.drawRoundedRect(x, y, w, self._DOT_H, self._DOT_H // 2, self._DOT_H // 2)
+            x += w + self._GAP
+        painter.end()
+
+    def mousePressEvent(self, event):
+        if self.total == 0:
+            return
+        visible = min(self.total, self._MAX_DOTS)
+        x = 0
+        for i in range(visible):
+            idx = self.offset + i
+            is_active = (idx == self.current)
+            w = self._DOT_W_ACTIVE if is_active else self._DOT_W_INACTIVE
+            if x <= event.x() <= x + w:
+                self.dot_clicked.emit(idx)
+                break
+            x += w + self._DOT_H
+
+
+# ── Main dialog ───────────────────────────────────────────────────────────────
+
 class NavigationPreviewDialog(QDialog):
-    """CPU-optimized preview dialog"""
-    
-    # GLOBAL CLASS VARIABLE - shared across all instances
     _global_close_requested = False
-    
-    # Signals untuk communicate back ke parent
-    selection_changed = pyqtSignal(int, bool)  # index, is_selected
-    download_requested = pyqtSignal(list)      # selected_items_data
-    
+
+    selection_changed  = pyqtSignal(int, bool)
+    download_requested = pyqtSignal(list)
+
     def __init__(self, items_data, start_index=0, parent=None):
         super().__init__(parent)
-        
-        # CHECK GLOBAL STATE FIRST
+
         if NavigationPreviewDialog._global_close_requested:
-            print("BLOCKED: Preview blocked by global close state")
-            self.reject()  # Close immediately
+            self.reject()
             return
-        
-        self.items_data = items_data
+
+        self.items_data    = items_data
         self.current_index = start_index
-        self.temp_files = []
-        
-        # Track selection state untuk setiap item
+        self.temp_files    = []
         self.selection_state = {i: False for i in range(len(items_data))}
-        
-        # ===== CPU OPTIMIZATION FLAGS =====
-        self.is_loading = False
-        self.is_closing = False
-        self.pending_load_timer = None
-        self.current_loader_thread = None
-        self.ui_update_timer = None
-        self._load_id = 0  # Incremented each load; used to discard stale thread results
-        
-        # Image cache untuk menghindari reload
-        self.image_cache = {}
-        self.max_cache_size = 10  # Cache maksimal 10 images
-        
-        # Reset global state when new preview opens successfully
+
+        self.is_closing             = False
+        self.pending_load_timer     = None
+        self.current_loader_thread  = None
+        self.ui_update_timer        = None
+        self._load_id               = 0
+        self.image_cache            = {}
+        self.max_cache_size         = 10
+
         NavigationPreviewDialog._global_close_requested = False
-        
+
         self.setWindowTitle("Image Preview")
         self.setWindowFlags(Qt.Window | Qt.WindowCloseButtonHint | Qt.WindowMaximizeButtonHint)
-        self.resize(800, 600)
-        
-        self.init_ui()
-        self.setup_shortcuts()
-        
-        # ===== CPU OPTIMIZATION: Delayed load =====
-        # Don't load immediately, give UI time to render first
-        self.initial_load_timer = QTimer()
-        self.initial_load_timer.setSingleShot(True)
-        self.initial_load_timer.timeout.connect(self.load_current_image)
-        self.initial_load_timer.start(100)  # 100ms delay
-    
+        self.resize(920, 680)
+        self.setMinimumSize(600, 480)
+
+        self._init_ui()
+        self._setup_shortcuts()
+        self._do_ui_update()
+
+        QTimer.singleShot(80, self.load_current_image)
+
+    # ── Class helpers ────────────────────────────────────────────────────────
     @classmethod
     def reset_global_state(cls):
-        """Reset global close state"""
         cls._global_close_requested = False
-        print("RESET: Global preview state reset")
-    
+
     @classmethod
     def set_global_close_state(cls):
-        """Set global close state"""
         cls._global_close_requested = True
-        print("BLOCKED: Global preview state set to CLOSED")
-    
-    def init_ui(self):
-        """Initialize UI - OPTIMIZED VERSION"""
-        layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(20, 20, 20, 20)
-       
-        # Navigation bar
-        nav_layout = QHBoxLayout()
-        nav_layout.setSpacing(20)
-        
-        # Previous button
-        self.prev_btn = QPushButton("← Previous")
-        self.prev_btn.setStyleSheet(self.get_button_style("#6c757d", "#5a6268"))
-        self.prev_btn.setFixedSize(110, 38)
-        self.prev_btn.clicked.connect(self.safe_previous_image)
-        
-        # Similarity badge
-        self.similarity_label = QLabel()
-        self.similarity_label.setStyleSheet("""
-            QLabel {
-                background-color: #28a745;
-                color: white;
-                border-radius: 18px;
-                padding: 8px 16px;
-                font-size: 13px;
-                font-weight: 600;
-            }
+
+    # ── UI init ──────────────────────────────────────────────────────────────
+    def _init_ui(self):
+        self.setStyleSheet(f"background-color: {C.DARK_BG};")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # ── Header bar ──────────────────────────────────────────────────────
+        header = QWidget()
+        header.setFixedHeight(52)
+        header.setStyleSheet(f"""
+            QWidget {{
+                background-color: rgba(26,29,35,0.95);
+                border-bottom: 1px solid {C.DARK_BORDER};
+            }}
         """)
-        self.similarity_label.setFixedSize(130, 36)
-        self.similarity_label.setAlignment(Qt.AlignCenter)
-        
-        # Next button
-        self.next_btn = QPushButton("Next →")
-        self.next_btn.setStyleSheet(self.get_button_style("#007bff", "#0056b3"))
-        self.next_btn.setFixedSize(110, 38)
-        self.next_btn.clicked.connect(self.safe_next_image)
-        
-        nav_layout.addWidget(self.prev_btn)
-        nav_layout.addStretch()
-        nav_layout.addWidget(self.similarity_label)
-        nav_layout.addStretch()
-        nav_layout.addWidget(self.next_btn)
-        layout.addLayout(nav_layout)
-        
-        # Image display area - OPTIMIZED
-        self.image_label = QLabel()
-        self.image_label.setAlignment(Qt.AlignCenter)
-        self.image_label.setStyleSheet("""
-            QLabel {
-                background-color: #2a2a2a;
-                color: white;
-                font-size: 16px;
-                border: 2px solid #444;
-                border-radius: 10px;
-                padding: 20px;
-            }
-        """)
-        # ===== CPU FIX: Set minimum size to avoid constant resizing =====
-        self.image_label.setMinimumSize(400, 300)
-        self.image_label.setMaximumSize(1200, 800)  # Prevent excessive scaling
-        layout.addWidget(self.image_label)
-        
-        # Bottom controls
-        bottom_layout = QHBoxLayout()
-        bottom_layout.setSpacing(15)
-        
-        self.outlet_label = QLabel()
-        self.outlet_label.setStyleSheet("font-size: 12px; color: #666; padding: 5px;")
-        
-        self.selection_summary_label = QLabel()
-        self.selection_summary_label.setStyleSheet("""
-            QLabel {
-                font-size: 12px; 
-                color: #007bff;
-                font-weight: 500;
-                padding: 5px;
-            }
-        """)
-        
-        # Selection checkbox
-        self.select_checkbox = QCheckBox("Select")
-        self.select_checkbox.setStyleSheet(self.get_checkbox_style())
-        self.select_checkbox.stateChanged.connect(self.safe_selection_changed)
-        
-        # Download selected button
-        self.download_selected_btn = QPushButton("↓ Download Selected")
-        self.download_selected_btn.setStyleSheet(self.get_button_style("#28a745", "#218838"))
-        self.download_selected_btn.clicked.connect(self.download_selected)
-        self.download_selected_btn.setEnabled(False)
-        
-        # CLOSE BUTTON
-        self.close_btn = QPushButton("Close")
-        self.close_btn.setStyleSheet(self.get_button_style("#dc3545", "#c82333"))
+        h_layout = QHBoxLayout(header)
+        h_layout.setContentsMargins(16, 0, 16, 0)
+        h_layout.setSpacing(12)
+
+        self.counter_label = QLabel()
+        self.counter_label.setStyleSheet(f"color: {C.TEXT_DISABLED}; font-size: 12px; font-weight: 500; background: transparent; border: none;")
+
+        self.title_label = QLabel()
+        self.title_label.setStyleSheet("color: white; font-size: 14px; font-weight: 600; background: transparent; border: none;")
+        self.title_label.setAlignment(Qt.AlignCenter)
+
+        self.close_btn = self._icon_btn("✕", tooltip="Close (Esc)")
         self.close_btn.clicked.connect(self.force_close)
-        
-        bottom_layout.addWidget(self.outlet_label)
-        bottom_layout.addWidget(self.selection_summary_label)        
-        bottom_layout.addStretch()
-        bottom_layout.addWidget(self.select_checkbox)
-        bottom_layout.addWidget(self.download_selected_btn)
-        bottom_layout.addWidget(self.close_btn)
-        layout.addLayout(bottom_layout)
-    
-    def get_button_style(self, bg_color, hover_color):
-        """Get consistent button style"""
-        return f"""
-            QPushButton {{
-                background-color: {bg_color};
+
+        self.download_btn = QPushButton("↓ Download")
+        self.download_btn.setFixedHeight(32)
+        self.download_btn.setStyleSheet(btn_success(32))
+        self.download_btn.clicked.connect(self.download_selected)
+        self.download_btn.setEnabled(False)
+
+        h_layout.addWidget(self.counter_label)
+        h_layout.addStretch()
+        h_layout.addWidget(self.title_label)
+        h_layout.addStretch()
+        h_layout.addWidget(self.download_btn)
+        h_layout.addWidget(self.close_btn)
+        root.addWidget(header)
+
+        # ── Image area ──────────────────────────────────────────────────────
+        self.image_area = QWidget()
+        self.image_area.setStyleSheet(f"background-color: {C.DARK_BG};")
+        self.image_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.image_area.setMouseTracking(True)
+        self.image_area.mouseMoveEvent = self._on_mouse_move
+        root.addWidget(self.image_area, stretch=1)
+
+        self.image_label = QLabel(self.image_area)
+        self.image_label.setAlignment(Qt.AlignCenter)
+        self.image_label.setStyleSheet("background: transparent; color: #6B7280; font-size: 14px; border: none;")
+        self.image_label.setGeometry(0, 0, 920, 580)
+
+        # Floating arrows
+        self.prev_btn = ArrowButton("left",  self.image_area)
+        self.next_btn = ArrowButton("right", self.image_area)
+        self.prev_btn.clicked.connect(self.safe_previous_image)
+        self.next_btn.clicked.connect(self.safe_next_image)
+
+        self._arrows_timer = QTimer(self)
+        self._arrows_timer.setSingleShot(True)
+        self._arrows_timer.setInterval(1800)
+        self._arrows_timer.timeout.connect(self._hide_arrows)
+
+        # ── Bottom bar ──────────────────────────────────────────────────────
+        self.bottom_bar = QWidget()
+        self.bottom_bar.setFixedHeight(56)
+        self.bottom_bar.setStyleSheet(f"""
+            QWidget {{
+                background-color: rgba(26,29,35,0.92);
+                border-top: 1px solid {C.DARK_BORDER};
+            }}
+        """)
+        b_layout = QHBoxLayout(self.bottom_bar)
+        b_layout.setContentsMargins(20, 0, 20, 0)
+        b_layout.setSpacing(16)
+
+        self.select_cb = QCheckBox("Select")
+        self.select_cb.setStyleSheet(f"""
+            QCheckBox {{
                 color: white;
+                font-size: 13px;
+                font-weight: 500;
+                spacing: 8px;
+                background: transparent;
+            }}
+            QCheckBox::indicator {{
+                width: 18px; height: 18px;
+                border-radius: 5px;
+                border: 2px solid rgba(255,255,255,0.3);
+                background: transparent;
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: {C.PRIMARY};
+                border-color: {C.PRIMARY};
+            }}
+            QCheckBox::indicator:hover {{
+                border-color: {C.PRIMARY};
+            }}
+        """)
+        self.select_cb.stateChanged.connect(self._on_selection_changed)
+
+        self.similarity_badge = QLabel()
+        self.similarity_badge.setFixedHeight(28)
+        self.similarity_badge.setAlignment(Qt.AlignCenter)
+        self.similarity_badge.setStyleSheet(f"""
+            QLabel {{
+                color: white;
+                border-radius: 14px;
+                padding: 0 12px;
+                font-size: 12px;
+                font-weight: 600;
+                background-color: {C.SUCCESS};
+            }}
+        """)
+
+        self.dot_strip = DotStrip()
+        self.dot_strip.dot_clicked.connect(self._go_to_index)
+
+        self.outlet_label = QLabel()
+        self.outlet_label.setStyleSheet(f"color: {C.TEXT_SECONDARY}; font-size: 12px; background: transparent; border: none;")
+
+        self.selected_count_label = QLabel()
+        self.selected_count_label.setStyleSheet(f"color: {C.PRIMARY}; font-size: 12px; font-weight: 600; background: transparent; border: none;")
+
+        b_layout.addWidget(self.select_cb)
+        b_layout.addWidget(self.similarity_badge)
+        b_layout.addStretch()
+        b_layout.addWidget(self.dot_strip)
+        b_layout.addStretch()
+        b_layout.addWidget(self.selected_count_label)
+        b_layout.addWidget(self.outlet_label)
+        root.addWidget(self.bottom_bar)
+
+    def _icon_btn(self, icon: str, tooltip: str = "") -> QPushButton:
+        btn = QPushButton(icon)
+        btn.setFixedSize(32, 32)
+        btn.setToolTip(tooltip)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(255,255,255,0.08);
+                color: rgba(255,255,255,0.7);
                 border: none;
-                border-radius: 6px;
-                padding: 8px 16px;
-                font-size: 13px;
-                font-weight: 500;
-                min-width: 70px;
+                border-radius: 8px;
+                font-size: 14px;
             }}
-            QPushButton:hover:enabled {{
-                background-color: {hover_color};
+            QPushButton:hover {{
+                background: rgba(255,255,255,0.15);
+                color: white;
             }}
-            QPushButton:disabled {{
-                background-color: #cccccc;
-                color: #999;
-            }}
-        """
-    
-    def get_checkbox_style(self):
-        """Get checkbox style"""
-        return """
-            QCheckBox {
-                font-size: 13px;
-                font-weight: 500;
-                color: #333;
-                padding: 8px;
-                background-color: #f8f9fa;
-                border-radius: 4px;
-            }
-            QCheckBox::indicator {
-                width: 18px;
-                height: 18px;
-                border-radius: 3px;
-                border: 2px solid #ddd;
-                background-color: white;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #007bff;
-                border-color: #007bff;
-            }
-            QCheckBox::indicator:hover {
-                border-color: #007bff;
-                background-color: #f0f8ff;
-            }
-        """
-    
-    def setup_shortcuts(self):
-        """Setup keyboard shortcuts - OPTIMIZED"""
-        try:
-            self.shortcuts = []
-            
-            # Arrow keys
-            left_shortcut = QShortcut(QKeySequence(Qt.Key_Left), self)
-            left_shortcut.activated.connect(self.safe_previous_image)
-            self.shortcuts.append(left_shortcut)
-            
-            right_shortcut = QShortcut(QKeySequence(Qt.Key_Right), self)
-            right_shortcut.activated.connect(self.safe_next_image)
-            self.shortcuts.append(right_shortcut)
-            
-            # Escape to close
-            escape_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
-            escape_shortcut.activated.connect(self.force_close)
-            self.shortcuts.append(escape_shortcut)
-            
-            # Space for select/deselect
-            space_shortcut = QShortcut(QKeySequence(Qt.Key_Space), self)
-            space_shortcut.activated.connect(self.toggle_current_selection)
-            self.shortcuts.append(space_shortcut)
-            
-        except Exception as e:
-            print(f"Shortcuts disabled: {e}")
-            self.shortcuts = []
-    
-    def cleanup_shortcuts(self):
-        """Cleanup keyboard shortcuts"""
-        if hasattr(self, 'shortcuts'):
-            for shortcut in self.shortcuts:
-                try:
-                    shortcut.setEnabled(False)
-                    shortcut.deleteLater()
-                except:
-                    pass
-            self.shortcuts.clear()
-    
+        """)
+        return btn
+
+    # ── Layout event: reposition floating elements ───────────────────────────
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reposition_overlay()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._reposition_overlay)
+
+    def _reposition_overlay(self):
+        if not hasattr(self, 'image_area'):
+            return
+        w = self.image_area.width()
+        h = self.image_area.height()
+        self.image_label.setGeometry(0, 0, w, h)
+        cy = (h - 48) // 2
+        self.prev_btn.move(16, cy)
+        self.next_btn.move(w - 64, cy)
+
+    # ── Mouse: show arrows on hover ──────────────────────────────────────────
+    def _on_mouse_move(self, event):
+        self._show_arrows()
+
+    def _show_arrows(self):
+        n = len(self.items_data)
+        self.prev_btn.fade(self.current_index > 0)
+        self.next_btn.fade(self.current_index < n - 1)
+        self._arrows_timer.start()
+
+    def _hide_arrows(self):
+        self.prev_btn.fade(False)
+        self.next_btn.fade(False)
+
+    # ── Keyboard shortcuts ───────────────────────────────────────────────────
+    def _setup_shortcuts(self):
+        self._shortcuts = []
+        pairs = [
+            (Qt.Key_Left,   self.safe_previous_image),
+            (Qt.Key_Right,  self.safe_next_image),
+            (Qt.Key_Escape, self.force_close),
+            (Qt.Key_Space,  self._toggle_selection),
+        ]
+        for key, slot in pairs:
+            sc = QShortcut(QKeySequence(key), self)
+            sc.activated.connect(slot)
+            self._shortcuts.append(sc)
+
+    def _cleanup_shortcuts(self):
+        for sc in getattr(self, '_shortcuts', []):
+            try:
+                sc.setEnabled(False)
+                sc.deleteLater()
+            except Exception:
+                pass
+        self._shortcuts = []
+
+    # ── Navigation ───────────────────────────────────────────────────────────
     def safe_previous_image(self):
-        """Safe wrapper dengan debouncing"""
         if self.is_closing or NavigationPreviewDialog._global_close_requested:
             return
-
         if self.pending_load_timer and self.pending_load_timer.isActive():
             self.pending_load_timer.stop()
-
         if self.current_index > 0:
             self.current_index -= 1
-            self.schedule_image_load()
+            self._schedule_load()
 
     def safe_next_image(self):
-        """Safe wrapper dengan debouncing"""
         if self.is_closing or NavigationPreviewDialog._global_close_requested:
             return
-
         if self.pending_load_timer and self.pending_load_timer.isActive():
             self.pending_load_timer.stop()
-
         if self.current_index < len(self.items_data) - 1:
             self.current_index += 1
-            self.schedule_image_load()
-    
-    def schedule_image_load(self):
-        """Schedule image loading dengan delay untuk debouncing"""
+            self._schedule_load()
+
+    def _go_to_index(self, index: int):
+        if self.is_closing or index == self.current_index:
+            return
+        self.current_index = index
+        self._schedule_load()
+
+    def _schedule_load(self):
         if not self.pending_load_timer:
-            self.pending_load_timer = QTimer()
+            self.pending_load_timer = QTimer(self)
             self.pending_load_timer.setSingleShot(True)
             self.pending_load_timer.timeout.connect(self.load_current_image)
-        
         self.pending_load_timer.start(120)
-        
-        # Update UI immediately (without image)
-        self.update_ui_info_only()
-    
-    def safe_selection_changed(self, state):
-        """Safe wrapper untuk selection changed"""
-        if self.is_loading or self.is_closing or NavigationPreviewDialog._global_close_requested:
+        self._update_ui_fast()
+
+    # ── Selection ────────────────────────────────────────────────────────────
+    def _toggle_selection(self):
+        if self.is_closing:
             return
-        self.on_selection_changed(state)
-    
-    def force_close(self):
-        """OPTIMIZED: Quick close dengan cleanup"""
-        print("CLOSE: Forcing close with cleanup")
-        
-        # SET GLOBAL STATE FIRST
-        NavigationPreviewDialog.set_global_close_state()
-        
-        # Set local state
-        self.is_closing = True
-        
-        # ===== CPU FIX: Cancel all pending operations =====
-        self.cancel_all_operations()
-        
-        # Disable all controls
-        self.disable_all_controls()
-        
-        # Close immediately
-        self.reject()
-    
-    def cancel_all_operations(self):
-        """Cancel all ongoing operations"""
-        # Cancel timers
-        if self.pending_load_timer:
-            self.pending_load_timer.stop()
-        
-        if hasattr(self, 'initial_load_timer'):
-            self.initial_load_timer.stop()
-        
-        if self.ui_update_timer:
-            self.ui_update_timer.stop()
-        
-        # Cancel image loading thread (non-blocking — thread checks cancelled flag)
-        if self.current_loader_thread and self.current_loader_thread.isRunning():
-            self.current_loader_thread.cancel()
-            self.current_loader_thread.quit()
-    
-    def disable_all_controls(self):
-        """Disable all UI controls"""
-        self.prev_btn.setEnabled(False)
-        self.next_btn.setEnabled(False)
-        self.select_checkbox.setEnabled(False)
-        self.download_selected_btn.setEnabled(False)
-        self.close_btn.setEnabled(False)
-    
-    def toggle_current_selection(self):
-        """Toggle selection of current image with spacebar"""
-        if self.is_loading or self.is_closing or NavigationPreviewDialog._global_close_requested:
+        self.select_cb.setChecked(not self.select_cb.isChecked())
+
+    def _on_selection_changed(self, state):
+        if self.is_closing:
             return
-        
-        current_state = self.select_checkbox.isChecked()
-        self.select_checkbox.setChecked(not current_state)
-    
-    def update_ui_info_only(self):
-        """Update only UI info without image - FAST"""
-        if self.is_closing or NavigationPreviewDialog._global_close_requested or not self.items_data:
+        is_selected = (state == Qt.Checked)
+        self.selection_state[self.current_index] = is_selected
+        self.selection_changed.emit(self.current_index, is_selected)
+        self._update_ui_fast()
+
+    # ── UI update ────────────────────────────────────────────────────────────
+    def _update_ui_fast(self):
+        if self.is_closing or not self.items_data:
             return
-        
-        # ===== CPU FIX: Batch UI updates dengan timer =====
         if not self.ui_update_timer:
-            self.ui_update_timer = QTimer()
+            self.ui_update_timer = QTimer(self)
             self.ui_update_timer.setSingleShot(True)
             self.ui_update_timer.timeout.connect(self._do_ui_update)
-        
         if not self.ui_update_timer.isActive():
-            self.ui_update_timer.start(50)  # Batch updates setiap 50ms
-    
+            self.ui_update_timer.start(40)
+
+    def update_ui_info(self):
+        self._update_ui_fast()
+
+    def update_ui_info_only(self):
+        self._update_ui_fast()
+
     def _do_ui_update(self):
-        """Actual UI update implementation"""
-        if self.is_closing or NavigationPreviewDialog._global_close_requested or not self.items_data:
+        if self.is_closing or not self.items_data:
             return
-            
         try:
-            current_item = self.items_data[self.current_index]
-            
-            # Update similarity
-            similarity = current_item.get('similarity', 0)
-            similarity_percent = similarity * 100
-            
-            # Color coding
-            if similarity_percent >= 80:
-                color = "#28a745"
-            elif similarity_percent >= 60:
-                color = "#ffc107"
-            elif similarity_percent >= 40:
-                color = "#fd7e14"
-            else:
-                color = "#dc3545"
-                
-            self.similarity_label.setStyleSheet(f"""
+            item = self.items_data[self.current_index]
+            n    = len(self.items_data)
+
+            # Header
+            self.counter_label.setText(f"{self.current_index + 1} / {n}")
+            filename = item.get('filename', 'Unknown')
+            short = filename[:30] + "…" if len(filename) > 30 else filename
+            self.title_label.setText(short)
+
+            # Similarity badge
+            sim = item.get('similarity', 0) * 100
+            color = similarity_color(sim)
+            self.similarity_badge.setText(f"{sim:.0f}% match")
+            self.similarity_badge.setStyleSheet(f"""
                 QLabel {{
-                    background-color: {color};
                     color: white;
-                    border-radius: 18px;
-                    padding: 8px 16px;
-                    font-size: 13px;
+                    border-radius: 14px;
+                    padding: 0 12px;
+                    font-size: 12px;
                     font-weight: 600;
-                    min-width: 130px;
+                    background-color: {color};
                 }}
             """)
-            self.similarity_label.setText(f"{similarity_percent:.1f}% match")
-            
-            # Update outlet
-            outlet_name = current_item.get('outlet_name', 'Unknown')
-            self.outlet_label.setText(f"Outlet: {outlet_name}")
-            
-            # Update navigation buttons
-            self.prev_btn.setEnabled(self.current_index > 0 and not self.is_closing)
-            self.next_btn.setEnabled(self.current_index < len(self.items_data) - 1 and not self.is_closing)
-            
-            # Update selection checkbox
-            self.select_checkbox.blockSignals(True)
-            self.select_checkbox.setChecked(self.selection_state.get(self.current_index, False))
-            self.select_checkbox.blockSignals(False)
-            self.select_checkbox.setEnabled(not self.is_closing)
-            
-            # Update selection summary
-            selected_count = sum(self.selection_state.values())
-            if selected_count > 0:
-                self.selection_summary_label.setText(f"{selected_count} selected")
-                self.download_selected_btn.setEnabled(True and not self.is_closing)
-                self.download_selected_btn.setText(f"↓ Download ({selected_count})")
+
+            # Outlet
+            outlet = item.get('outlet_name', '')
+            self.outlet_label.setText(f"📍 {outlet}" if outlet else "")
+
+            # Dot strip
+            self.dot_strip.set_state(n, self.current_index)
+
+            # Checkbox
+            self.select_cb.blockSignals(True)
+            self.select_cb.setChecked(self.selection_state.get(self.current_index, False))
+            self.select_cb.blockSignals(False)
+
+            # Selected count + download button
+            sel_count = sum(self.selection_state.values())
+            if sel_count:
+                self.selected_count_label.setText(f"{sel_count} selected")
+                self.download_btn.setText(f"↓ Download ({sel_count})")
+                self.download_btn.setEnabled(True)
             else:
-                self.selection_summary_label.setText("")
-                self.download_selected_btn.setEnabled(False)
-                self.download_selected_btn.setText("↓ Download Selected")
-            
-            # Update window title
-            filename = current_item.get('filename', 'Unknown')
-            short_filename = filename[:25] + "..." if len(filename) > 25 else filename
-            self.setWindowTitle(f"Image Preview - {short_filename} ({self.current_index + 1}/{len(self.items_data)})")
-            
+                self.selected_count_label.setText("")
+                self.download_btn.setText("↓ Download")
+                self.download_btn.setEnabled(False)
+
+            # Arrow visibility hint (no fade, just enable)
+            self.prev_btn.setEnabled(self.current_index > 0)
+            self.next_btn.setEnabled(self.current_index < n - 1)
+
         except Exception as e:
-            print(f"Error updating UI info: {e}")
-    
-    def update_ui_info(self):
-        """Compatibility method - delegates to optimized version"""
-        self.update_ui_info_only()
-    
-    def on_selection_changed(self, state):
-        """Handle checkbox selection change"""
-        if self.is_closing or NavigationPreviewDialog._global_close_requested:
-            return
-            
-        try:
-            is_selected = state == 2
-            self.selection_state[self.current_index] = is_selected
-            
-            # Emit signal untuk parent
-            self.selection_changed.emit(self.current_index, is_selected)
-            
-            # Update UI
-            self.update_ui_info_only()
-            
-        except Exception as e:
-            print(f"Error in selection changed: {e}")
-    
+            logger.error(f"UI update error: {e}")
+
+    # ── Image loading ─────────────────────────────────────────────────────────
     def load_current_image(self):
-        """Load current image - OPTIMIZED dengan caching dan background loading"""
         if self.is_closing or NavigationPreviewDialog._global_close_requested or not self.items_data:
             return
 
-        # Cancel any existing loader (non-blocking — thread checks cancelled flag)
         if self.current_loader_thread and self.current_loader_thread.isRunning():
             self.current_loader_thread.cancel()
             self.current_loader_thread.quit()
 
-        # Increment load_id so any in-flight result from a cancelled thread is ignored
         self._load_id += 1
         load_id = self._load_id
 
         try:
-            current_item = self.items_data[self.current_index]
+            item = self.items_data[self.current_index]
+            url  = item.get('thumbnail', '') or item.get('original', '')
 
-            thumbnail_url = current_item.get('thumbnail', '') or current_item.get('original', '')
-
-            if not thumbnail_url:
-                self.image_label.setText("❌ No image available")
-                self.update_ui_info_only()
+            if not url:
+                self.image_label.setText("No image available")
+                self._do_ui_update()
                 return
 
-            cache_key = f"{self.current_index}_{thumbnail_url}"
+            cache_key = f"{self.current_index}_{url}"
             if cache_key in self.image_cache:
-                self.display_pixmap(self.image_cache[cache_key])
-                self.update_ui_info_only()
+                self._display_pixmap(self.image_cache[cache_key])
+                self._do_ui_update()
                 return
 
-            self.is_loading = True
             self.image_label.clear()
-            self.image_label.setText("Loading...")
-            self.update_ui_info_only()
+            self.image_label.setText("Loading…")
 
-            self.current_loader_thread = ImageLoaderThread(thumbnail_url)
-            # Use closures to carry load_id so stale results are discarded
+            self.current_loader_thread = ImageLoaderThread(url)
             self.current_loader_thread.image_loaded.connect(
-                lambda px, lid=load_id: self.on_image_loaded(px, lid)
+                lambda px, lid=load_id: self._on_image_loaded(px, lid)
             )
             self.current_loader_thread.loading_failed.connect(
-                lambda msg, lid=load_id: self.on_image_failed(msg, lid)
+                lambda msg, lid=load_id: self._on_image_failed(msg, lid)
             )
             self.current_loader_thread.finished.connect(
-                lambda lid=load_id: self.on_loading_finished(lid)
+                lambda lid=load_id: self._on_loading_finished(lid)
             )
             self.current_loader_thread.start()
 
         except Exception as e:
-            print(f"Error loading current image: {e}")
-            if not NavigationPreviewDialog._global_close_requested:
-                self.image_label.setText(f"❌ Error: {str(e)}")
-            self.is_loading = False
-            self.update_ui_info_only()
-    
-    def on_image_loaded(self, pixmap, load_id):
-        """Handle successful image loading"""
+            logger.error(f"Load error: {e}")
+            self.image_label.setText(f"Error: {e}")
+
+    def _on_image_loaded(self, pixmap, load_id):
         if load_id != self._load_id or self.is_closing or NavigationPreviewDialog._global_close_requested:
             return
-
-        current_item = self.items_data[self.current_index]
-        thumbnail_url = current_item.get('thumbnail', '') or current_item.get('original', '')
-        cache_key = f"{self.current_index}_{thumbnail_url}"
-
+        item = self.items_data[self.current_index]
+        url  = item.get('thumbnail', '') or item.get('original', '')
+        key  = f"{self.current_index}_{url}"
         if len(self.image_cache) >= self.max_cache_size:
-            oldest_key = next(iter(self.image_cache))
-            del self.image_cache[oldest_key]
+            del self.image_cache[next(iter(self.image_cache))]
+        self.image_cache[key] = pixmap
+        self._display_pixmap(pixmap)
 
-        self.image_cache[cache_key] = pixmap
-        self.display_pixmap(pixmap)
+    def _on_image_failed(self, msg, load_id):
+        if load_id != self._load_id or self.is_closing:
+            return
+        self.image_label.setText(f"Could not load image\n{msg}")
 
-    def on_image_failed(self, error_message, load_id):
-        """Handle image loading failure"""
+    def _on_loading_finished(self, load_id):
         if load_id != self._load_id:
             return
-        if not NavigationPreviewDialog._global_close_requested and not self.is_closing:
-            self.image_label.setText(f"❌ {error_message}")
+        self._do_ui_update()
 
-    def on_loading_finished(self, load_id):
-        """Handle loading completion"""
-        if load_id != self._load_id:
+    def _display_pixmap(self, pixmap):
+        if self.is_closing or pixmap.isNull():
             return
-        self.is_loading = False
-        if not NavigationPreviewDialog._global_close_requested and not self.is_closing:
-            self.update_ui_info_only()
-    
-    def display_pixmap(self, pixmap):
-        """Display pixmap with OPTIMIZED scaling"""
-        if self.is_closing or NavigationPreviewDialog._global_close_requested or pixmap.isNull():
-            return
-            
-        try:
-            # ===== CPU FIX: Limit maximum image size untuk performance =====
-            max_width = 800   # Reduced from screen-based calculation
-            max_height = 600  # Reduced from screen-based calculation
-            
-            # Scale only if necessary
-            if pixmap.width() > max_width or pixmap.height() > max_height:
-                # ===== CPU FIX: Use faster scaling =====
-                scaled_pixmap = pixmap.scaled(
-                    max_width, max_height, 
-                    Qt.KeepAspectRatio, 
-                    Qt.FastTransformation  # Changed from SmoothTransformation
-                )
-            else:
-                scaled_pixmap = pixmap
-            
-            # Final check before display
-            if not NavigationPreviewDialog._global_close_requested:
-                self.image_label.setPixmap(scaled_pixmap)
-                
-                # ===== CPU FIX: Don't resize dialog frequently =====
-                # Only resize if significantly different
-                current_size = self.size()
-                new_width = min(scaled_pixmap.width() + 80, 1000)
-                new_height = min(scaled_pixmap.height() + 200, 800)
-                
-                if abs(current_size.width() - new_width) > 100 or abs(current_size.height() - new_height) > 100:
-                    self.resize(new_width, new_height)
-            
-        except Exception as e:
-            if not NavigationPreviewDialog._global_close_requested:
-                self.image_label.setText(f"❌ Display error: {str(e)}")
-    
-    def previous_image(self):
-        """Go to previous image - OPTIMIZED"""
-        self.safe_previous_image()
-    
-    def next_image(self):
-        """Go to next image - OPTIMIZED"""
-        self.safe_next_image()
-    
-    def get_selected_items(self):
-        """Get selected items for download"""
-        selected_items = []
-        for index, is_selected in self.selection_state.items():
-            if is_selected and index < len(self.items_data):
-                item_data = self.items_data[index].copy()
-                
-                # Use original URL for download
-                original_url = item_data.get('original', '')
-                if original_url:
-                    item_data['url_or_path'] = original_url
-                else:
-                    thumbnail_url = item_data.get('thumbnail', '')
-                    item_data['url_or_path'] = thumbnail_url
-                
-                selected_items.append({
-                    'index': index,
-                    'data': item_data
-                })
-        return selected_items
-    
-    def download_selected(self):
-        """Download selected images"""
-        if self.is_closing or NavigationPreviewDialog._global_close_requested:
-            return
-            
-        try:
-            selected_items = self.get_selected_items()
-            
-            if not selected_items:
-                QMessageBox.information(self, "Download", "No images selected.")
-                return
-            
-            # Emit signal to parent
-            self.download_requested.emit(selected_items)
-            
-        except Exception as e:
-            QMessageBox.critical(self, "Download Error", f"Failed: {str(e)}")
-    
-    def closeEvent(self, event):
-        """OPTIMIZED cleanup"""
-        print("CLEANUP: Dialog closing with optimized cleanup")
-        
-        # Set global close state
+        area_w = self.image_label.width()  or 800
+        area_h = self.image_label.height() or 560
+        max_w  = max(area_w - 40, 200)
+        max_h  = max(area_h - 40, 200)
+        if pixmap.width() > max_w or pixmap.height() > max_h:
+            pixmap = pixmap.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if not NavigationPreviewDialog._global_close_requested:
+            self.image_label.setPixmap(pixmap)
+
+    # ── Close ─────────────────────────────────────────────────────────────────
+    def force_close(self):
         NavigationPreviewDialog.set_global_close_state()
-        
         self.is_closing = True
-        self.__class__._global_close_requested = True
-        
-        # ===== CPU FIX: Quick cleanup =====
-        self.cancel_all_operations()
-        self.cleanup_shortcuts()
-        
-        # Clear image cache
-        if hasattr(self, 'image_cache'):
-            self.image_cache.clear()
-        
-        # Clean temp files
-        if hasattr(self, 'temp_files'):
-            for temp_file in self.temp_files:
+        self._cancel_all()
+        self.reject()
+
+    def _cancel_all(self):
+        for t in (self.pending_load_timer, getattr(self, 'initial_load_timer', None),
+                  self.ui_update_timer, self._arrows_timer):
+            if t:
                 try:
-                    if os.path.exists(temp_file):
-                        os.unlink(temp_file)
-                except:
+                    t.stop()
+                except Exception:
                     pass
-        
-        # Accept event
+        if self.current_loader_thread and self.current_loader_thread.isRunning():
+            self.current_loader_thread.cancel()
+            self.current_loader_thread.quit()
+
+    def closeEvent(self, event):
+        NavigationPreviewDialog.set_global_close_state()
+        self.is_closing = True
+        self._cancel_all()
+        self._cleanup_shortcuts()
+        self.image_cache.clear()
+        for f in getattr(self, 'temp_files', []):
+            try:
+                if os.path.exists(f):
+                    os.unlink(f)
+            except Exception:
+                pass
         event.accept()
+
+    # ── Download ──────────────────────────────────────────────────────────────
+    def get_selected_items(self):
+        result = []
+        for idx, selected in self.selection_state.items():
+            if selected and idx < len(self.items_data):
+                d = self.items_data[idx].copy()
+                d['url_or_path'] = d.get('original', '') or d.get('thumbnail', '')
+                result.append({'index': idx, 'data': d})
+        return result
+
+    def download_selected(self):
+        if self.is_closing:
+            return
+        items = self.get_selected_items()
+        if not items:
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.information(self, "Download", "No images selected.")
+            return
+        self.download_requested.emit(items)
+
+    # ── Compat aliases (used by explorer_window) ──────────────────────────────
+    def previous_image(self):
+        self.safe_previous_image()
+
+    def next_image(self):
+        self.safe_next_image()
+
+    def safe_selection_changed(self, state):
+        if not self.is_closing:
+            self._on_selection_changed(state)
+
+    def cancel_all_operations(self):
+        self._cancel_all()
