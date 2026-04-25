@@ -291,28 +291,23 @@ class ThumbnailLoaderThread(QThread):
     
     def load_thumbnail(self, url, item, similarity, attempts):
         """Load single thumbnail with retry"""
-        max_attempts = 3
-        
+        max_attempts = 2
+
         try:
-            # Progressive timeout: 60s, 90s, 120s
-            timeout = 60 + (attempts * 30)
+            timeout = 10 + (attempts * 5)  # 10s, then 15s
             response = requests.get(url, timeout=timeout)
-            
+
             if response.status_code == 200:
                 pixmap = QPixmap()
                 if pixmap.loadFromData(response.content):
                     self.thumbnail_ready.emit(url, pixmap, item, similarity)
                     return
-                    
+
         except Exception as e:
             print(f"Thumbnail load error (attempt {attempts + 1}/{max_attempts}): {e}")
-        
-        # Retry logic
+
         if attempts + 1 < max_attempts:
-            print(f"Retrying thumbnail in 2 seconds: {url}")
-            self.msleep(2000)  # Wait 2 seconds before retry
-            
-            # Add retry task back to queue
+            self.msleep(500)
             with QMutexLocker(self.mutex):
                 self.task_queue.append({
                     'url': url,
@@ -321,7 +316,6 @@ class ThumbnailLoaderThread(QThread):
                     'attempts': attempts + 1
                 })
         else:
-            # Max attempts reached, emit empty pixmap
             print(f"Max attempts reached for: {url}")
             self.thumbnail_ready.emit(url, QPixmap(), item, similarity)
     
@@ -395,6 +389,9 @@ class ExplorerWindow(QMainWindow):
         
         # Download worker
         self.download_worker = None
+
+        # Guard against queued double-click events reopening preview after close
+        self._preview_opening = False
 
         # ===== TAMBAHKAN INI: Face Recognition Model Management =====
         self._face_detector = None
@@ -947,7 +944,9 @@ class ExplorerWindow(QMainWindow):
 
     def _open_search_result(self, item):
         """Open search result - CHECK GLOBAL STATE FIRST"""
-        
+        if self._preview_opening:
+            return
+
         # RESET global state when user clicks to open new preview
         NavigationPreviewDialog.reset_global_state()
         
@@ -993,14 +992,16 @@ class ExplorerWindow(QMainWindow):
 
     def open_enhanced_preview(self, items_data, start_index=0):
         """Open navigation preview with selection support"""
+        self._preview_opening = True
         try:
             dialog = NavigationPreviewDialog(items_data, start_index, self)
-            # Connect the download signal from preview to main window
             dialog.download_requested.connect(self.handle_preview_download)
             dialog.exec_()
-            # self.log_with_timestamp("✅ Image preview completed")
         except Exception as e:
             self.log_with_timestamp(f"❌ Error opening preview: {str(e)}")
+        finally:
+            # Delay re-enabling so queued double-click events from rapid navigation are ignored
+            QTimer.singleShot(400, lambda: setattr(self, '_preview_opening', False))
     
     def handle_preview_download(self, selected_items_data):
         """Handle download request from preview dialog"""

@@ -125,6 +125,7 @@ class NavigationPreviewDialog(QDialog):
         self.pending_load_timer = None
         self.current_loader_thread = None
         self.ui_update_timer = None
+        self._load_id = 0  # Incremented each load; used to discard stale thread results
         
         # Image cache untuk menghindari reload
         self.image_cache = {}
@@ -353,26 +354,24 @@ class NavigationPreviewDialog(QDialog):
     
     def safe_previous_image(self):
         """Safe wrapper dengan debouncing"""
-        if self.is_loading or self.is_closing or NavigationPreviewDialog._global_close_requested:
+        if self.is_closing or NavigationPreviewDialog._global_close_requested:
             return
-        
-        # ===== CPU FIX: Debounce rapid navigation =====
+
         if self.pending_load_timer and self.pending_load_timer.isActive():
             self.pending_load_timer.stop()
-        
+
         if self.current_index > 0:
             self.current_index -= 1
             self.schedule_image_load()
-    
+
     def safe_next_image(self):
         """Safe wrapper dengan debouncing"""
-        if self.is_loading or self.is_closing or NavigationPreviewDialog._global_close_requested:
+        if self.is_closing or NavigationPreviewDialog._global_close_requested:
             return
-        
-        # ===== CPU FIX: Debounce rapid navigation =====
+
         if self.pending_load_timer and self.pending_load_timer.isActive():
             self.pending_load_timer.stop()
-        
+
         if self.current_index < len(self.items_data) - 1:
             self.current_index += 1
             self.schedule_image_load()
@@ -384,8 +383,7 @@ class NavigationPreviewDialog(QDialog):
             self.pending_load_timer.setSingleShot(True)
             self.pending_load_timer.timeout.connect(self.load_current_image)
         
-        # ===== CPU FIX: 200ms debounce untuk rapid navigation =====
-        self.pending_load_timer.start(200)
+        self.pending_load_timer.start(120)
         
         # Update UI immediately (without image)
         self.update_ui_info_only()
@@ -427,11 +425,10 @@ class NavigationPreviewDialog(QDialog):
         if self.ui_update_timer:
             self.ui_update_timer.stop()
         
-        # Cancel image loading thread
+        # Cancel image loading thread (non-blocking — thread checks cancelled flag)
         if self.current_loader_thread and self.current_loader_thread.isRunning():
             self.current_loader_thread.cancel()
             self.current_loader_thread.quit()
-            self.current_loader_thread.wait(1000)  # Wait max 1 second
     
     def disable_all_controls(self):
         """Disable all UI controls"""
@@ -557,48 +554,50 @@ class NavigationPreviewDialog(QDialog):
         """Load current image - OPTIMIZED dengan caching dan background loading"""
         if self.is_closing or NavigationPreviewDialog._global_close_requested or not self.items_data:
             return
-        
-        # Cancel any existing loader
+
+        # Cancel any existing loader (non-blocking — thread checks cancelled flag)
         if self.current_loader_thread and self.current_loader_thread.isRunning():
             self.current_loader_thread.cancel()
             self.current_loader_thread.quit()
-            self.current_loader_thread.wait(500)
-        
+
+        # Increment load_id so any in-flight result from a cancelled thread is ignored
+        self._load_id += 1
+        load_id = self._load_id
+
         try:
             current_item = self.items_data[self.current_index]
-            
-            # Use thumbnail for display
-            thumbnail_url = current_item.get('thumbnail', '')
-            if not thumbnail_url:
-                thumbnail_url = current_item.get('original', '')
-            
+
+            thumbnail_url = current_item.get('thumbnail', '') or current_item.get('original', '')
+
             if not thumbnail_url:
                 self.image_label.setText("❌ No image available")
                 self.update_ui_info_only()
                 return
-            
-            # ===== CPU FIX: Check cache first =====
+
             cache_key = f"{self.current_index}_{thumbnail_url}"
             if cache_key in self.image_cache:
-                print(f"✅ Using cached image for index {self.current_index}")
-                cached_pixmap = self.image_cache[cache_key]
-                self.display_pixmap(cached_pixmap)
+                self.display_pixmap(self.image_cache[cache_key])
                 self.update_ui_info_only()
                 return
-            
-            # Show loading state
+
             self.is_loading = True
             self.image_label.clear()
             self.image_label.setText("Loading...")
             self.update_ui_info_only()
-            
-            # ===== CPU FIX: Load in background thread =====
+
             self.current_loader_thread = ImageLoaderThread(thumbnail_url)
-            self.current_loader_thread.image_loaded.connect(self.on_image_loaded)
-            self.current_loader_thread.loading_failed.connect(self.on_image_failed)
-            self.current_loader_thread.finished.connect(self.on_loading_finished)
+            # Use closures to carry load_id so stale results are discarded
+            self.current_loader_thread.image_loaded.connect(
+                lambda px, lid=load_id: self.on_image_loaded(px, lid)
+            )
+            self.current_loader_thread.loading_failed.connect(
+                lambda msg, lid=load_id: self.on_image_failed(msg, lid)
+            )
+            self.current_loader_thread.finished.connect(
+                lambda lid=load_id: self.on_loading_finished(lid)
+            )
             self.current_loader_thread.start()
-                
+
         except Exception as e:
             print(f"Error loading current image: {e}")
             if not NavigationPreviewDialog._global_close_requested:
@@ -606,32 +605,33 @@ class NavigationPreviewDialog(QDialog):
             self.is_loading = False
             self.update_ui_info_only()
     
-    def on_image_loaded(self, pixmap):
+    def on_image_loaded(self, pixmap, load_id):
         """Handle successful image loading"""
-        if self.is_closing or NavigationPreviewDialog._global_close_requested:
+        if load_id != self._load_id or self.is_closing or NavigationPreviewDialog._global_close_requested:
             return
-        
-        # ===== CPU FIX: Cache the loaded image =====
+
         current_item = self.items_data[self.current_index]
         thumbnail_url = current_item.get('thumbnail', '') or current_item.get('original', '')
         cache_key = f"{self.current_index}_{thumbnail_url}"
-        
-        # Manage cache size
+
         if len(self.image_cache) >= self.max_cache_size:
-            # Remove oldest entry
             oldest_key = next(iter(self.image_cache))
             del self.image_cache[oldest_key]
-        
+
         self.image_cache[cache_key] = pixmap
         self.display_pixmap(pixmap)
-    
-    def on_image_failed(self, error_message):
+
+    def on_image_failed(self, error_message, load_id):
         """Handle image loading failure"""
+        if load_id != self._load_id:
+            return
         if not NavigationPreviewDialog._global_close_requested and not self.is_closing:
             self.image_label.setText(f"❌ {error_message}")
-    
-    def on_loading_finished(self):
+
+    def on_loading_finished(self, load_id):
         """Handle loading completion"""
+        if load_id != self._load_id:
+            return
         self.is_loading = False
         if not NavigationPreviewDialog._global_close_requested and not self.is_closing:
             self.update_ui_info_only()
